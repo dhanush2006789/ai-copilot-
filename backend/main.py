@@ -4,6 +4,8 @@ import io
 import json
 import math
 import operator
+import re
+import uuid
 from pathlib import Path
 
 import httpx
@@ -15,7 +17,10 @@ from pypdf import PdfReader
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
+NOTES_DIR = BASE_DIR / "notes"
+NOTES_DIR.mkdir(exist_ok=True)
 INDEX_FILE = DATA_DIR / "index.json"
+MEMORY_FILE = DATA_DIR / "memory.json"
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 EMBED_URL = "http://localhost:11434/api/embed"
@@ -24,18 +29,33 @@ EMBED_MODEL = "nomic-embed-text"
 
 app = FastAPI()
 
-# All document chunks live here: {"source", "page", "text", "embedding"}
+# Document chunks: {"source", "page", "text", "embedding"}
 CHUNKS: list[dict] = (
     json.loads(INDEX_FILE.read_text(encoding="utf-8")) if INDEX_FILE.exists() else []
 )
+# Long-term memory: a list of short facts about the user
+MEMORY: list[str] = (
+    json.loads(MEMORY_FILE.read_text(encoding="utf-8")) if MEMORY_FILE.exists() else []
+)
+# Actions waiting for the user's Approve / Deny click
+PENDING: dict[str, asyncio.Future] = {}
 
 
 def save_index():
     INDEX_FILE.write_text(json.dumps(CHUNKS), encoding="utf-8")
 
 
+def save_memory():
+    MEMORY_FILE.write_text(json.dumps(MEMORY, ensure_ascii=False), encoding="utf-8")
+
+
 class ChatRequest(BaseModel):
     messages: list[dict]
+    plan: bool = False
+
+
+class ApprovalRequest(BaseModel):
+    approved: bool
 
 
 def build_system_prompt() -> dict:
@@ -44,7 +64,12 @@ def build_system_prompt() -> dict:
         "You are a helpful assistant. Use the calculator tool for math and "
         "the web_search tool for current information. For simple conversation, "
         "answer directly without tools. "
+        "When the user shares a lasting fact about themselves (name, goals, "
+        "preferences), call the remember tool. "
+        "Only call write_note when the user asks to save or write a note. "
     )
+    if MEMORY:
+        text += "Things you remember about the user: " + "; ".join(MEMORY) + ". "
     if files:
         text += (
             f"The user has uploaded these documents: {', '.join(files)}. "
@@ -60,7 +85,7 @@ def build_system_prompt() -> dict:
 async def embed(texts: list[str]) -> list[list[float]]:
     vectors = []
     async with httpx.AsyncClient(timeout=None) as client:
-        for i in range(0, len(texts), 16):  # batches of 16
+        for i in range(0, len(texts), 16):
             r = await client.post(
                 EMBED_URL, json={"model": EMBED_MODEL, "input": texts[i : i + 16]}
             )
@@ -151,46 +176,66 @@ def web_search(query: str) -> str:
         return f"Search error: {e}"
 
 
-SYNC_TOOLS = {"calculator": calculator, "web_search": web_search}
+def remember(fact: str) -> str:
+    fact = str(fact).strip()
+    if not fact:
+        return "Nothing to remember"
+    if fact not in MEMORY:
+        MEMORY.append(fact)
+        save_memory()
+    return f"Remembered: {fact}"
+
+
+def write_note(title: str, content: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", str(title)).strip("-")[:50] or "note"
+    path = NOTES_DIR / f"{safe}.md"
+    path.write_text(f"# {title}\n\n{content}\n", encoding="utf-8")
+    return f"Saved note to notes/{path.name}"
+
+
+SYNC_TOOLS = {
+    "calculator": calculator,
+    "web_search": web_search,
+    "remember": remember,
+    "write_note": write_note,
+}
 ASYNC_TOOLS = {"search_documents": search_documents}
+APPROVAL_TOOLS = {"write_note"}  # risky tools: user must click Approve
+
+
+def tool_def(name, description, props):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {k: {"type": "string"} for k in props},
+                "required": props,
+            },
+        },
+    }
+
 
 TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "calculator",
-            "description": "Evaluate a math expression like 12*(3+4)",
-            "parameters": {
-                "type": "object",
-                "properties": {"expression": {"type": "string"}},
-                "required": ["expression"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Search the web for current information",
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_documents",
-            "description": "Search the user's uploaded documents for relevant passages",
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"],
-            },
-        },
-    },
+    tool_def("calculator", "Evaluate a math expression like 12*(3+4)", ["expression"]),
+    tool_def("web_search", "Search the web for current information", ["query"]),
+    tool_def(
+        "search_documents",
+        "Search the user's uploaded documents for relevant passages",
+        ["query"],
+    ),
+    tool_def(
+        "remember",
+        "Save a lasting fact about the user to long-term memory",
+        ["fact"],
+    ),
+    tool_def(
+        "write_note",
+        "Save a note as a file. Only use when the user asks to save a note",
+        ["title", "content"],
+    ),
 ]
 
 
@@ -212,6 +257,97 @@ async def run_tool(name: str, args) -> str:
     return f"Unknown tool: {name}"
 
 
+# ---------- AGENT LOOP ----------
+async def agent_loop(client: httpx.AsyncClient, messages: list, max_rounds: int = 5):
+    """Ask the model, run any tools it requests, repeat until it answers."""
+    for _ in range(max_rounds):
+        r = await client.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL,
+                "messages": messages,
+                "tools": TOOLS,
+                "stream": False,
+            },
+        )
+        data = r.json()
+        if "message" not in data:
+            yield f"Ollama error: {data.get('error', data)}"
+            return
+
+        msg = data["message"]
+        calls = msg.get("tool_calls")
+        if not calls:
+            content = msg.get("content", "")
+            messages.append({"role": "assistant", "content": content})
+            yield content
+            return
+
+        messages.append(msg)
+        for call in calls:
+            name = call["function"]["name"]
+            args = call["function"].get("arguments", {})
+
+            if name in APPROVAL_TOOLS:
+                approval_id = uuid.uuid4().hex[:8]
+                fut = asyncio.get_running_loop().create_future()
+                PENDING[approval_id] = fut
+                shown = json.dumps(args, ensure_ascii=False)[:300]
+                yield f"\n[⏳ approval needed: {name} {shown}] [[id:{approval_id}]]\n"
+                try:
+                    approved = await asyncio.wait_for(fut, timeout=300)
+                except asyncio.TimeoutError:
+                    approved = False
+                finally:
+                    PENDING.pop(approval_id, None)
+                if approved:
+                    yield "[✅ approved]\n"
+                    result = await run_tool(name, args)
+                else:
+                    yield "[❌ denied]\n"
+                    result = "The user denied this action. Do not retry it."
+            else:
+                yield f"\n[🔧 using {name}: {args}]\n"
+                result = await run_tool(name, args)
+
+            messages.append({"role": "tool", "tool_name": name, "content": result})
+    yield "\n(Stopped: too many tool steps)"
+
+
+# ---------- PLANNER ----------
+async def make_plan(client: httpx.AsyncClient, goal: str) -> list[str]:
+    schema = {
+        "type": "object",
+        "properties": {"steps": {"type": "array", "items": {"type": "string"}}},
+        "required": ["steps"],
+    }
+    r = await client.post(
+        OLLAMA_URL,
+        json={
+            "model": MODEL,
+            "stream": False,
+            "format": schema,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a planner. Break the user's goal into 2 to 4 "
+                        "short, concrete steps. Available tools: calculator, "
+                        "web_search, search_documents, remember, write_note. "
+                        'Reply as JSON: {"steps": ["...", "..."]}'
+                    ),
+                },
+                {"role": "user", "content": goal},
+            ],
+        },
+    )
+    try:
+        steps = json.loads(r.json()["message"]["content"])["steps"]
+        return [str(s) for s in steps][:4]
+    except Exception:
+        return []
+
+
 # ---------- ROUTES ----------
 @app.get("/")
 def home():
@@ -220,8 +356,7 @@ def home():
 
 @app.get("/documents")
 def list_documents():
-    names = sorted({c["source"] for c in CHUNKS})
-    return {"documents": names}
+    return {"documents": sorted({c["source"] for c in CHUNKS})}
 
 
 @app.post("/documents/clear")
@@ -229,6 +364,27 @@ def clear_documents():
     CHUNKS.clear()
     save_index()
     return {"documents": []}
+
+
+@app.get("/memory")
+def get_memory():
+    return {"memory": MEMORY}
+
+
+@app.post("/memory/clear")
+def clear_memory():
+    MEMORY.clear()
+    save_memory()
+    return {"memory": []}
+
+
+@app.post("/approve/{approval_id}")
+def approve(approval_id: str, body: ApprovalRequest):
+    fut = PENDING.get(approval_id)
+    if fut and not fut.done():
+        fut.set_result(body.approved)
+        return {"ok": True}
+    return JSONResponse({"error": "Nothing pending with that id"}, 404)
 
 
 @app.post("/upload")
@@ -265,7 +421,6 @@ async def upload(file: UploadFile = File(...)):
             500,
         )
 
-    # replace old chunks if the same file is uploaded again
     CHUNKS[:] = [c for c in CHUNKS if c["source"] != name]
     for (pg, text), vec in zip(pieces, vectors):
         CHUNKS.append({"source": name, "page": pg, "text": text, "embedding": vec})
@@ -279,38 +434,54 @@ async def chat(req: ChatRequest):
         messages = [build_system_prompt()] + list(req.messages)
         try:
             async with httpx.AsyncClient(timeout=None) as client:
-                for _ in range(5):  # max 5 tool rounds
-                    r = await client.post(
-                        OLLAMA_URL,
-                        json={
-                            "model": MODEL,
-                            "messages": messages,
-                            "tools": TOOLS,
-                            "stream": False,
-                        },
+                steps: list[str] = []
+                if req.plan:
+                    goal = next(
+                        (
+                            m.get("content", "")
+                            for m in reversed(req.messages)
+                            if m.get("role") == "user"
+                        ),
+                        "",
                     )
-                    data = r.json()
-                    if "message" not in data:
-                        yield f"Ollama error: {data.get('error', data)}"
-                        return
+                    steps = await make_plan(client, goal)
 
-                    msg = data["message"]
-                    calls = msg.get("tool_calls")
-                    if not calls:
-                        yield msg.get("content", "")
-                        return
-
-                    messages.append(msg)
-                    for call in calls:
-                        name = call["function"]["name"]
-                        args = call["function"].get("arguments", {})
-                        yield f"\n[🔧 using {name}: {args}]\n"
-                        result = await run_tool(name, args)
+                if steps:
+                    listing = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+                    yield f"[📋 plan]\n{listing}\n\n"
+                    for i, step in enumerate(steps, 1):
                         messages.append(
-                            {"role": "tool", "tool_name": name, "content": result}
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Step {i} of {len(steps)}: {step}\n"
+                                    "Do only this step, using tools if needed, "
+                                    "and report the result briefly."
+                                ),
+                            }
                         )
-                yield "\n(Stopped: too many tool steps)"
+                        yield f"--- Step {i} ---\n"
+                        async for chunk in agent_loop(client, messages):
+                            yield chunk
+                        yield "\n\n"
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Now give the final answer to my original goal, "
+                            "combining the results of all steps.",
+                        }
+                    )
+                    yield "--- Final answer ---\n"
+                    async for chunk in agent_loop(client, messages):
+                        yield chunk
+                else:
+                    async for chunk in agent_loop(client, messages):
+                        yield chunk
         except httpx.ConnectError:
             yield "Cannot reach Ollama. Open the Ollama app and try again."
 
-    return StreamingResponse(stream(), media_type="text/plain")
+    return StreamingResponse(
+        stream(),
+        media_type="text/plain",
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
+    )

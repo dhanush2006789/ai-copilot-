@@ -5,18 +5,20 @@
   <title>AI Copilot</title>
   <style>
     body { font-family: sans-serif; max-width: 700px; margin: 30px auto; }
-    #chat { border: 1px solid #ccc; height: 380px; overflow-y: auto; padding: 10px; white-space: pre-wrap; }
+    #chat { border: 1px solid #ccc; height: 360px; overflow-y: auto; padding: 10px; white-space: pre-wrap; }
     .user { color: #0057d9; margin-top: 8px; }
     .bot { color: #222; margin-top: 8px; }
-    #msg { width: 80%; padding: 8px; }
+    #msg { width: 70%; padding: 8px; }
     button { padding: 8px 14px; }
-    #docs { margin: 10px 0; padding: 8px; background: #f4f4f4; font-size: 14px; }
+    .panel { margin: 10px 0; padding: 8px; background: #f4f4f4; font-size: 14px; }
+    .approve-box { margin: 6px 0; padding: 8px; background: #fff3cd; border: 1px solid #e0c36a; }
+    .approve-box button { margin-right: 8px; }
   </style>
 </head>
 <body>
   <h2>AI Copilot</h2>
 
-  <div id="docs">
+  <div class="panel">
     <b>Documents:</b> <span id="doclist">none</span><br><br>
     <input type="file" id="file" accept=".pdf,.txt,.md">
     <button onclick="upload()">Upload</button>
@@ -24,14 +26,21 @@
     <span id="status"></span>
   </div>
 
+  <div class="panel">
+    <b>Memory:</b> <span id="memlist">empty</span>
+    <button onclick="clearMemory()">Clear memory</button>
+  </div>
+
   <div id="chat"></div>
   <br>
   <input id="msg" placeholder="Type a message..." onkeydown="if(event.key==='Enter')send()">
   <button onclick="send()">Send</button>
+  <label><input type="checkbox" id="plan"> Plan mode</label>
 
   <script>
     const history = [];
     const chat = document.getElementById("chat");
+    const handled = new Set();
 
     function addLine(cls, label, text) {
       const div = document.createElement("div");
@@ -48,10 +57,15 @@
     }
 
     async function loadDocs() {
-      const res = await fetch("/documents");
-      const data = await res.json();
+      const data = await (await fetch("/documents")).json();
       document.getElementById("doclist").textContent =
         data.documents.length ? data.documents.join(", ") : "none";
+    }
+
+    async function loadMemory() {
+      const data = await (await fetch("/memory")).json();
+      document.getElementById("memlist").textContent =
+        data.memory.length ? data.memory.join(" | ") : "empty";
     }
 
     async function upload() {
@@ -79,6 +93,32 @@
       loadDocs();
     }
 
+    async function clearMemory() {
+      await fetch("/memory/clear", { method: "POST" });
+      loadMemory();
+    }
+
+    function showApproval(id) {
+      const box = document.createElement("div");
+      box.className = "approve-box";
+      box.appendChild(document.createTextNode("The AI wants to run the action above. Allow it? "));
+      for (const [label, value] of [["Approve", true], ["Deny", false]]) {
+        const btn = document.createElement("button");
+        btn.textContent = label;
+        btn.onclick = async () => {
+          await fetch("/approve/" + id, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ approved: value })
+          });
+          box.remove();
+        };
+        box.appendChild(btn);
+      }
+      chat.appendChild(box);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
     async function send() {
       const input = document.getElementById("msg");
       const text = input.value.trim();
@@ -91,7 +131,10 @@
       const res = await fetch("/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: history })
+        body: JSON.stringify({
+          messages: history,
+          plan: document.getElementById("plan").checked
+        })
       });
 
       const reader = res.body.getReader();
@@ -101,13 +144,21 @@
         const { done, value } = await reader.read();
         if (done) break;
         reply += decoder.decode(value, { stream: true });
-        botSpan.textContent = reply;
+        for (const m of reply.matchAll(/\[\[id:([a-f0-9]+)\]\]/g)) {
+          if (!handled.has(m[1])) { handled.add(m[1]); showApproval(m[1]); }
+        }
+        botSpan.textContent = reply.replace(/ ?\[\[id:[a-f0-9]+\]\]/g, "");
         chat.scrollTop = chat.scrollHeight;
       }
-      history.push({ role: "assistant", content: reply.replace(/\[🔧[^\n]*\]\n?/g, "") });
+      history.push({
+        role: "assistant",
+        content: reply.replace(/\[(🔧|⏳|✅|❌|📋)[^\n]*\n?/g, "")
+      });
+      loadMemory();
     }
 
     loadDocs();
+    loadMemory();
   </script>
 </body>
 </html>
