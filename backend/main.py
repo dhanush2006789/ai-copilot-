@@ -5,6 +5,7 @@ import json
 import math
 import operator
 import re
+import time
 import uuid
 from pathlib import Path
 
@@ -13,6 +14,14 @@ from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from pypdf import PdfReader
+from evals import (
+    TESTS,
+    check_test,
+    extract_tools,
+    log_request,
+    router as evals_router,
+    save_eval_run,
+)
 
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
@@ -28,6 +37,7 @@ MODEL = "llama3.2:3b"
 EMBED_MODEL = "nomic-embed-text"
 
 app = FastAPI()
+app.include_router(evals_router)
 
 # Document chunks: {"source", "page", "text", "embedding"}
 CHUNKS: list[dict] = (
@@ -58,12 +68,32 @@ class ApprovalRequest(BaseModel):
     approved: bool
 
 
+GREETINGS = {
+    "hi", "hii", "hello", "hey", "thanks", "thank you", "ok", "okay",
+    "bye", "good morning", "good evening", "say hello",
+}
+
+
+def is_small_talk(text: str) -> bool:
+    return str(text).strip().lower().strip("!.? ") in GREETINGS
+
+
+def last_user_message(messages: list[dict]) -> str:
+    return next(
+        (m.get("content", "") for m in reversed(messages) if m.get("role") == "user"),
+        "",
+    )
+
+
 def build_system_prompt() -> dict:
     files = sorted({c["source"] for c in CHUNKS})
     text = (
         "You are a helpful assistant. Use the calculator tool for math and "
         "the web_search tool for current information. For simple conversation, "
-        "answer directly without tools. "
+        "answer directly without tools. Never use any tool for greetings, "
+        "thanks, or small talk such as 'hello'. "
+        "After a calculator or web_search result, state the answer to the "
+        "user directly. "
         "When the user shares a lasting fact about themselves (name, goals, "
         "preferences), call the remember tool. "
         "Only call write_note when the user asks to save or write a note. "
@@ -73,10 +103,12 @@ def build_system_prompt() -> dict:
     if files:
         text += (
             f"The user has uploaded these documents: {', '.join(files)}. "
-            "When the question could be about their content, call "
-            "search_documents first, then answer ONLY from the results and "
-            "cite sources like (filename, p.3). If the results do not contain "
-            "the answer, say you could not find it in the documents."
+            "ONLY when the user explicitly asks about the documents or their "
+            "content, call search_documents, answer from the results, and "
+            "cite sources like (filename, p.3). If those results do not "
+            "contain the answer, say you could not find it in the documents. "
+            "For math, general knowledge, or chat, ignore the documents "
+            "completely and never mention them."
         )
     return {"role": "system", "content": text}
 
@@ -258,25 +290,25 @@ async def run_tool(name: str, args) -> str:
 
 
 # ---------- AGENT LOOP ----------
-async def agent_loop(client: httpx.AsyncClient, messages: list, max_rounds: int = 5):
+async def agent_loop(
+    client: httpx.AsyncClient,
+    messages: list,
+    max_rounds: int = 5,
+    use_tools: bool = True,
+):
     """Ask the model, run any tools it requests, repeat until it answers."""
     for _ in range(max_rounds):
-        r = await client.post(
-            OLLAMA_URL,
-            json={
-                "model": MODEL,
-                "messages": messages,
-                "tools": TOOLS,
-                "stream": False,
-            },
-        )
+        payload = {"model": MODEL, "messages": messages, "stream": False}
+        if use_tools:
+            payload["tools"] = TOOLS
+        r = await client.post(OLLAMA_URL, json=payload)
         data = r.json()
         if "message" not in data:
             yield f"Ollama error: {data.get('error', data)}"
             return
 
         msg = data["message"]
-        calls = msg.get("tool_calls")
+        calls = msg.get("tool_calls") if use_tools else None
         if not calls:
             content = msg.get("content", "")
             messages.append({"role": "assistant", "content": content})
@@ -284,6 +316,7 @@ async def agent_loop(client: httpx.AsyncClient, messages: list, max_rounds: int 
             return
 
         messages.append(msg)
+        results = []
         for call in calls:
             name = call["function"]["name"]
             args = call["function"].get("arguments", {})
@@ -310,7 +343,17 @@ async def agent_loop(client: httpx.AsyncClient, messages: list, max_rounds: int 
                 yield f"\n[🔧 using {name}: {args}]\n"
                 result = await run_tool(name, args)
 
+            results.append((name, result))
             messages.append({"role": "tool", "tool_name": name, "content": result})
+
+        # Calculator answers come straight from the tool, not from the model
+        if results and all(n == "calculator" for n, _ in results):
+            last_result = results[-1][1]
+            if not last_result.startswith("Error"):
+                final = f"The answer is {last_result}"
+                messages.append({"role": "assistant", "content": final})
+                yield f"\n{final}"
+                return
     yield "\n(Stopped: too many tool steps)"
 
 
@@ -428,23 +471,52 @@ async def upload(file: UploadFile = File(...)):
     return {"filename": name, "chunks": len(pieces)}
 
 
+@app.post("/evals/run")
+async def run_evals():
+    results = []
+    async with httpx.AsyncClient(timeout=None) as client:
+        for t in TESTS:
+            start = time.time()
+            messages = [
+                build_system_prompt(),
+                {"role": "user", "content": t["question"]},
+            ]
+            reply = ""
+            try:
+                async for chunk in agent_loop(
+                    client, messages, use_tools=not is_small_talk(t["question"])
+                ):
+                    reply += chunk
+            except httpx.ConnectError:
+                reply = "Cannot reach Ollama"
+            tools = extract_tools(reply)
+            tool_ok, contains_ok = check_test(t, reply, tools)
+            results.append(
+                {
+                    "question": t["question"],
+                    "tool_ok": tool_ok,
+                    "contains_ok": contains_ok,
+                    "passed": tool_ok and contains_ok,
+                    "seconds": round(time.time() - start, 1),
+                }
+            )
+    passed = sum(1 for r in results if r["passed"])
+    save_eval_run(passed, len(results))
+    return {"passed": passed, "total": len(results), "results": results}
+
+
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    async def stream():
+    question = last_user_message(req.messages)
+    small_talk = is_small_talk(question)
+
+    async def stream_inner():
         messages = [build_system_prompt()] + list(req.messages)
         try:
             async with httpx.AsyncClient(timeout=None) as client:
                 steps: list[str] = []
-                if req.plan:
-                    goal = next(
-                        (
-                            m.get("content", "")
-                            for m in reversed(req.messages)
-                            if m.get("role") == "user"
-                        ),
-                        "",
-                    )
-                    steps = await make_plan(client, goal)
+                if req.plan and not small_talk:
+                    steps = await make_plan(client, question)
 
                 if steps:
                     listing = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
@@ -475,10 +547,23 @@ async def chat(req: ChatRequest):
                     async for chunk in agent_loop(client, messages):
                         yield chunk
                 else:
-                    async for chunk in agent_loop(client, messages):
+                    async for chunk in agent_loop(
+                        client, messages, use_tools=not small_talk
+                    ):
                         yield chunk
         except httpx.ConnectError:
             yield "Cannot reach Ollama. Open the Ollama app and try again."
+
+    async def stream():
+        # wrapper: passes text through while recording it for the dashboard
+        start = time.time()
+        reply = ""
+        try:
+            async for chunk in stream_inner():
+                reply += chunk
+                yield chunk
+        finally:
+            log_request(question, req.plan, reply, time.time() - start)
 
     return StreamingResponse(
         stream(),
