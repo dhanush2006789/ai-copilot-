@@ -52,7 +52,7 @@
         botDiv.innerHTML = "<b>AI:</b> " + reply;
         chat.scrollTop = chat.scrollHeight;
       }
-      history.push({ role: "assistant", content: reply });
+      history.push({ role: "assistant", content: reply.replace(/\[🔧[^\n]*\]\n?/g, "") });
     }
   </script>
 </body>
