@@ -17,7 +17,7 @@
 </head>
 <body>
   <h2>AI Copilot</h2>
-<a href="/dashboard" target="_blank">Open dashboard</a>
+  <a href="/dashboard" target="_blank">Open dashboard</a>
 
   <div class="panel">
     <b>Documents:</b> <span id="doclist">none</span><br><br>
@@ -79,9 +79,16 @@
       try {
         const res = await fetch("/upload", { method: "POST", body: form });
         const data = await res.json();
-        status.textContent = res.ok
-          ? "Done: " + data.chunks + " chunks indexed"
-          : "Error: " + data.error;
+        if (res.ok) {
+          let msg = "Done: " + data.chunks + " chunks indexed";
+          if (data.warnings) {
+            msg += " | WARNING: " + data.warnings +
+              " chunk(s) contain suspicious instructions (they will be neutralised)";
+          }
+          status.textContent = msg;
+        } else {
+          status.textContent = "Error: " + data.error;
+        }
       } catch (e) {
         status.textContent = "Upload failed: " + e;
       }
