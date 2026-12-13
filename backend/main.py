@@ -4,6 +4,7 @@ import io
 import json
 import math
 import operator
+import os
 import re
 import time
 import uuid
@@ -40,9 +41,11 @@ NOTES_DIR.mkdir(exist_ok=True)
 INDEX_FILE = DATA_DIR / "index.json"
 MEMORY_FILE = DATA_DIR / "memory.json"
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
-EMBED_URL = "http://localhost:11434/api/embed"
-MODEL = "llama3.2:3b"
+# On your PC this is localhost. In Docker, compose sets it to host.docker.internal
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+OLLAMA_URL = f"{OLLAMA_HOST}/api/chat"
+EMBED_URL = f"{OLLAMA_HOST}/api/embed"
+MODEL = os.getenv("CHAT_MODEL", "llama3.2:3b")
 EMBED_MODEL = "nomic-embed-text"
 
 app = FastAPI()
@@ -424,6 +427,11 @@ async def make_plan(client: httpx.AsyncClient, goal: str) -> list[str]:
 @app.get("/")
 def home():
     return FileResponse(BASE_DIR / "static" / "index.html")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "ollama": OLLAMA_HOST, "model": MODEL}
 
 
 @app.get("/documents")
